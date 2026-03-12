@@ -1,0 +1,77 @@
+name: "Docker Manifest Stage"
+description: "Create and push a multi-arch Docker manifest from platform-specific images in AWS ECR"
+inputs:
+  ECR_USERNAME:
+    description: "AWS ECR registry URL (e.g. 123456789.dkr.ecr.us-west-2.amazonaws.com)"
+    required: true
+  ECR_REGION:
+    description: "AWS region for ECR"
+    required: false
+    default: "us-west-2"
+  REPO:
+    description: "Full GitHub repository (owner/name)"
+    required: true
+  IMAGE_PREFIX:
+    description: "Image tag prefix (e.g. pull, prod)"
+    required: true
+  VERSION:
+    description: "Version or SHA used in image tags"
+    required: true
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install jq
+      shell: bash
+      run: |
+        if ! command -v jq &> /dev/null; then
+          sudo apt-get install -y jq
+        fi
+
+    - name: Login to ECR
+      shell: bash
+      run: |
+        aws ecr get-login-password --region ${{ inputs.ECR_REGION }} | \
+          docker login --username AWS --password-stdin ${{ inputs.ECR_USERNAME }}
+
+    - name: Create and push manifest
+      shell: bash
+      run: |
+        REPO="${{ inputs.REPO }}"
+        REPO_NAME="${REPO##*/}"
+        ECR_REGISTRY="${{ inputs.ECR_USERNAME }}"
+        PREFIX="${{ inputs.IMAGE_PREFIX }}"
+        VERSION="${{ inputs.VERSION }}"
+
+        echo "Creating multi-arch manifest for $ECR_REGISTRY/$REPO_NAME:${PREFIX}-${VERSION}"
+
+        # Pull the platform-specific images so Docker knows about them locally
+        docker pull --platform linux/amd64 $ECR_REGISTRY/$REPO_NAME:${PREFIX}-amd-${VERSION}
+        docker pull --platform linux/arm64 $ECR_REGISTRY/$REPO_NAME:${PREFIX}-arm-${VERSION}
+
+        # Get the digest for the specific platform from each manifest list
+        AMD_DIGEST=$(docker manifest inspect $ECR_REGISTRY/$REPO_NAME:${PREFIX}-amd-${VERSION} | \
+          jq -r '.manifests[] | select(.platform.architecture == "amd64") | .digest')
+
+        ARM_DIGEST=$(docker manifest inspect $ECR_REGISTRY/$REPO_NAME:${PREFIX}-arm-${VERSION} | \
+          jq -r '.manifests[] | select(.platform.architecture == "arm64") | .digest')
+
+        echo "AMD digest: $AMD_DIGEST"
+        echo "ARM digest: $ARM_DIGEST"
+
+        # Create manifest using the specific digests, not the manifest list tags
+        docker manifest create $ECR_REGISTRY/$REPO_NAME:${PREFIX}-${VERSION} \
+          --amend $ECR_REGISTRY/$REPO_NAME@$AMD_DIGEST \
+          --amend $ECR_REGISTRY/$REPO_NAME@$ARM_DIGEST
+
+        docker manifest annotate $ECR_REGISTRY/$REPO_NAME:${PREFIX}-${VERSION} \
+          $ECR_REGISTRY/$REPO_NAME@$AMD_DIGEST \
+          --os linux --arch amd64
+
+        docker manifest annotate $ECR_REGISTRY/$REPO_NAME:${PREFIX}-${VERSION} \
+          $ECR_REGISTRY/$REPO_NAME@$ARM_DIGEST \
+          --os linux --arch arm64
+
+        docker manifest push $ECR_REGISTRY/$REPO_NAME:${PREFIX}-${VERSION}
+
+        echo "Manifest pushed: $ECR_REGISTRY/$REPO_NAME:${PREFIX}-${VERSION}"
